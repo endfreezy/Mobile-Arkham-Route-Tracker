@@ -38,12 +38,13 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -86,6 +87,7 @@ private const val GITHUB_REPO = "Mobile-Arkham-Route-Tracker"
 private const val PREFS_NAME = "arkham_tracker_prefs"
 private const val KEY_SAVED_HOST = "saved_host_ip_port"
 private const val KEY_KEEP_SCREEN_ON = "keep_screen_on"
+private const val KEY_SHOW_COMPLETED = "show_completed_objectives"
 
 data class RouteEntryUi(
     val id: Int,
@@ -237,68 +239,20 @@ private fun installApkFile(context: Context, apkFile: File) {
     context.startActivity(intent)
 }
 
-private fun startApkDownload(
-    context: Context,
-    apkUrl: String,
-    fileName: String,
-    onStatusChange: (String) -> Unit
-) {
-    try {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
-            !context.packageManager.canRequestPackageInstalls()
-        ) {
-            onStatusChange("Enable 'Install unknown apps' permission, then tap Update again.")
-            val settingsIntent = Intent(
-                android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-                Uri.parse("package:${context.packageName}")
-            ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            context.startActivity(settingsIntent)
-            return
-        }
-
-        val downloadsDir = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
-        val targetFile = File(downloadsDir, fileName)
-        if (targetFile.exists()) {
-            targetFile.delete()
-        }
-
-        val downloadManager = context.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
-        val request = DownloadManager.Request(Uri.parse(apkUrl))
-            .setTitle("ArkhamTracker $fileName")
-            .setDescription("Downloading update...")
-            .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE)
-            .setDestinationUri(Uri.fromFile(targetFile))
-
-        val downloadId = downloadManager.enqueue(request)
-        onStatusChange("Downloading update...")
-
-        val receiver = object : BroadcastReceiver() {
-            override fun onReceive(ctx: Context?, intent: Intent?) {
-                val receivedId = intent?.getLongExtra(DownloadManager.EXTRA_DOWNLOAD_ID, -1L) ?: -1L
-                if (receivedId == downloadId) {
-                    try {
-                        ctx?.unregisterReceiver(this)
-                    } catch (_: Exception) {
-                    }
-                    if (targetFile.exists()) {
-                        onStatusChange("Opening installer...")
-                        installApkFile(context, targetFile)
-                    } else {
-                        onStatusChange("Downloaded file not found.")
-                    }
-                }
+private fun queryDownloadProgress(downloadManager: DownloadManager, downloadId: Long): Int? {
+    val query = DownloadManager.Query().setFilterById(downloadId)
+    downloadManager.query(query)?.use { cursor ->
+        if (cursor.moveToFirst()) {
+            val soFarIdx = cursor.getColumnIndex("bytes_so_far")
+            val totalIdx = cursor.getColumnIndex("total_size")
+            val soFar = if (soFarIdx != -1) cursor.getLong(soFarIdx) else -1L
+            val total = if (totalIdx != -1) cursor.getLong(totalIdx) else -1L
+            if (total > 0L && soFar >= 0L) {
+                return ((soFar * 100L) / total).toInt().coerceIn(0, 100)
             }
         }
-
-        ContextCompat.registerReceiver(
-            context,
-            receiver,
-            IntentFilter(DownloadManager.ACTION_DOWNLOAD_COMPLETE),
-            ContextCompat.RECEIVER_NOT_EXPORTED
-        )
-    } catch (e: Exception) {
-        onStatusChange("Download failed: ${e.message ?: "error"}")
     }
+    return null
 }
 
 @Composable
@@ -327,15 +281,22 @@ fun ArkhamLiveScreen() {
     val initialKeepScreenOn = remember {
         prefs.getBoolean(KEY_KEEP_SCREEN_ON, true)
     }
+    val initialShowCompleted = remember {
+        prefs.getBoolean(KEY_SHOW_COMPLETED, true)
+    }
 
     var hostInput by remember { mutableStateOf(initialHost) }
     var activeUrl by remember { mutableStateOf(buildStateUrl(initialHost)) }
     var isConnected by remember { mutableStateOf(false) }
     var keepScreenOn by remember { mutableStateOf(initialKeepScreenOn) }
+    var showCompleted by remember { mutableStateOf(initialShowCompleted) }
     var showSettingsDialog by remember { mutableStateOf(false) }
     var showAboutDialog by remember { mutableStateOf(false) }
     var updateInfo by remember { mutableStateOf<ReleaseUpdateInfo?>(null) }
     var updateStatusText by remember { mutableStateOf<String?>(null) }
+    var downloadProgress by remember { mutableStateOf<Int?>(null) }
+    var activeDownloadId by remember { mutableStateOf<Long?>(null) }
+    var activeDownloadFile by remember { mutableStateOf<File?>(null) }
     var state by remember { mutableStateOf(LiveTrackerUiState()) }
 
     fun saveAndApplyHost() {
@@ -348,6 +309,87 @@ fun ArkhamLiveScreen() {
             hostInput = cleaned
             prefs.edit().putString(KEY_SAVED_HOST, cleaned).apply()
             activeUrl = buildStateUrl(cleaned)
+        }
+    }
+
+    fun startApkUpdate(info: ReleaseUpdateInfo) {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+                !context.packageManager.canRequestPackageInstalls()
+            ) {
+                updateStatusText = "Enable 'Install unknown apps' permission, then tap Update again."
+                val settingsIntent = Intent(
+                    android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                    Uri.parse("package:${context.packageName}")
+                ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                context.startActivity(settingsIntent)
+                return
+            }
+
+            val fileName = "ArkhamTracker-${info.tagName}.apk"
+            val downloadsDir = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
+            val targetFile = File(downloadsDir, fileName)
+            if (targetFile.exists()) {
+                targetFile.delete()
+            }
+
+            val downloadManager = context.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
+            val request = DownloadManager.Request(Uri.parse(info.apkUrl))
+                .setTitle("ArkhamTracker $fileName")
+                .setDescription("Downloading update...")
+                .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE)
+                .setDestinationUri(Uri.fromFile(targetFile))
+
+            val downloadId = downloadManager.enqueue(request)
+            activeDownloadId = downloadId
+            activeDownloadFile = targetFile
+            downloadProgress = 0
+            updateStatusText = "Downloading update... 0%"
+
+            val receiver = object : BroadcastReceiver() {
+                override fun onReceive(ctx: Context?, intent: Intent?) {
+                    val receivedId = intent?.getLongExtra(DownloadManager.EXTRA_DOWNLOAD_ID, -1L) ?: -1L
+                    if (receivedId == downloadId) {
+                        try {
+                            ctx?.unregisterReceiver(this)
+                        } catch (_: Exception) {
+                        }
+                        activeDownloadId = null
+                        if (targetFile.exists()) {
+                            downloadProgress = 100
+                            updateStatusText = "Downloading update... 100% — Opening installer..."
+                            installApkFile(context, targetFile)
+                        } else {
+                            downloadProgress = null
+                            updateStatusText = "Downloaded file not found."
+                        }
+                    }
+                }
+            }
+
+            ContextCompat.registerReceiver(
+                context,
+                receiver,
+                IntentFilter(DownloadManager.ACTION_DOWNLOAD_COMPLETE),
+                ContextCompat.RECEIVER_NOT_EXPORTED
+            )
+        } catch (e: Exception) {
+            downloadProgress = null
+            activeDownloadId = null
+            updateStatusText = "Download failed: ${e.message ?: "error"}"
+        }
+    }
+
+    LaunchedEffect(activeDownloadId) {
+        val id = activeDownloadId ?: return@LaunchedEffect
+        val downloadManager = context.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
+        while (activeDownloadId == id) {
+            val pct = queryDownloadProgress(downloadManager, id)
+            if (pct != null) {
+                downloadProgress = pct
+                updateStatusText = "Downloading update... $pct%"
+            }
+            delay(250L)
         }
     }
 
@@ -371,14 +413,22 @@ fun ArkhamLiveScreen() {
         }
     }
 
-    val entriesToShow = remember(state.entries) {
+    val sortedEntries = remember(state.entries) {
         state.entries.sortedWith(
             compareByDescending<RouteEntryUi> { it.checked }
                 .thenBy { it.id }
         )
     }
 
-    val nextUncheckedIndex = remember(entriesToShow) {
+    val nextUncheckedIndex = remember(sortedEntries) {
+        sortedEntries.indexOfFirst { !it.checked }
+    }
+
+    val entriesToShow = remember(sortedEntries, showCompleted) {
+        if (showCompleted) sortedEntries else sortedEntries.filter { !it.checked }
+    }
+
+    val visibleNextUncheckedIndex = remember(entriesToShow) {
         entriesToShow.indexOfFirst { !it.checked }
     }
 
@@ -390,7 +440,7 @@ fun ArkhamLiveScreen() {
     var previousCheckedIds by remember { mutableStateOf<Set<Int>>(emptySet()) }
     var hasInitializedEntries by remember { mutableStateOf(false) }
 
-    LaunchedEffect(entriesToShow, nextUncheckedIndex) {
+    LaunchedEffect(entriesToShow, visibleNextUncheckedIndex) {
         val currentCheckedIds = entriesToShow.filter { it.checked }.map { it.id }.toSet()
         if (!hasInitializedEntries) {
             previousCheckedIds = currentCheckedIds
@@ -399,8 +449,8 @@ fun ArkhamLiveScreen() {
         }
 
         val newlyCheckedIds = currentCheckedIds - previousCheckedIds
-        if (newlyCheckedIds.isNotEmpty() && nextUncheckedIndex != -1) {
-            entriesListState.animateScrollToItem(nextUncheckedIndex)
+        if (newlyCheckedIds.isNotEmpty() && visibleNextUncheckedIndex != -1) {
+            entriesListState.animateScrollToItem(visibleNextUncheckedIndex)
         }
         previousCheckedIds = currentCheckedIds
     }
@@ -411,6 +461,8 @@ fun ArkhamLiveScreen() {
             onDismissRequest = {
                 updateInfo = null
                 updateStatusText = null
+                downloadProgress = null
+                activeDownloadId = null
             },
             title = {
                 Text(
@@ -434,6 +486,13 @@ fun ArkhamLiveScreen() {
                             fontSize = 13.sp
                         )
                     }
+                    if (downloadProgress != null) {
+                        Spacer(modifier = Modifier.height(10.dp))
+                        LinearProgressIndicator(
+                            progress = { (downloadProgress!! / 100f).coerceIn(0f, 1f) },
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
                     if (updateStatusText != null) {
                         Spacer(modifier = Modifier.height(8.dp))
                         Text(
@@ -448,18 +507,19 @@ fun ArkhamLiveScreen() {
                 TextButton(
                     onClick = {
                         if (info.apkUrl.isNotBlank()) {
-                            startApkDownload(
-                                context = context,
-                                apkUrl = info.apkUrl,
-                                fileName = "ArkhamTracker-${info.tagName}.apk",
-                                onStatusChange = { updateStatusText = it }
-                            )
+                            startApkUpdate(info)
                         } else if (info.htmlUrl.isNotBlank()) {
                             uriHandler.openUri(info.htmlUrl)
                         }
                     }
                 ) {
-                    Text(if (info.apkUrl.isNotBlank()) "Update" else "Open Release")
+                    Text(
+                        text = if (info.apkUrl.isNotBlank()) {
+                            if (downloadProgress != null) "${downloadProgress}%" else "Update"
+                        } else {
+                            "Open Release"
+                        }
+                    )
                 }
             },
             dismissButton = {
@@ -467,6 +527,8 @@ fun ArkhamLiveScreen() {
                     onClick = {
                         updateInfo = null
                         updateStatusText = null
+                        downloadProgress = null
+                        activeDownloadId = null
                     }
                 ) {
                     Text("Later")
@@ -487,31 +549,60 @@ fun ArkhamLiveScreen() {
                 )
             },
             text = {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
-                        Text(
-                            text = "Keep Screen On",
-                            color = Color.White,
-                            fontWeight = FontWeight.SemiBold,
-                            fontSize = 14.sp
-                        )
-                        Text(
-                            text = "Prevent screen sleep while tracking",
-                            color = Color(0xFF8B949E),
-                            fontSize = 12.sp
+                Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                            Text(
+                                text = "Keep Screen On",
+                                color = Color.White,
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 14.sp
+                            )
+                            Text(
+                                text = "Prevent screen sleep while tracking",
+                                color = Color(0xFF8B949E),
+                                fontSize = 12.sp
+                            )
+                        }
+                        Switch(
+                            checked = keepScreenOn,
+                            onCheckedChange = { checked ->
+                                keepScreenOn = checked
+                                prefs.edit().putBoolean(KEY_KEEP_SCREEN_ON, checked).apply()
+                            }
                         )
                     }
-                    Switch(
-                        checked = keepScreenOn,
-                        onCheckedChange = { checked ->
-                            keepScreenOn = checked
-                            prefs.edit().putBoolean(KEY_KEEP_SCREEN_ON, checked).apply()
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                            Text(
+                                text = "Show completed objectives",
+                                color = Color.White,
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 14.sp
+                            )
+                            Text(
+                                text = "Display checked objectives in the route list",
+                                color = Color(0xFF8B949E),
+                                fontSize = 12.sp
+                            )
                         }
-                    )
+                        Switch(
+                            checked = showCompleted,
+                            onCheckedChange = { checked ->
+                                showCompleted = checked
+                                prefs.edit().putBoolean(KEY_SHOW_COMPLETED, checked).apply()
+                            }
+                        )
+                    }
                 }
             },
             confirmButton = {
@@ -636,6 +727,7 @@ fun ArkhamLiveScreen() {
                     Spacer(modifier = Modifier.height(6.dp))
                     EntriesList(
                         entries = entriesToShow,
+                        nextUncheckedIndex = visibleNextUncheckedIndex,
                         listState = entriesListState,
                         modifier = Modifier.fillMaxSize()
                     )
@@ -700,6 +792,7 @@ fun ArkhamLiveScreen() {
                 ) {
                     EntriesList(
                         entries = entriesToShow,
+                        nextUncheckedIndex = visibleNextUncheckedIndex,
                         listState = entriesListState,
                         modifier = Modifier
                             .fillMaxWidth()
@@ -851,6 +944,7 @@ private fun ErrorBanner(errorMessage: String?) {
 @Composable
 private fun EntriesList(
     entries: List<RouteEntryUi>,
+    nextUncheckedIndex: Int,
     listState: LazyListState,
     modifier: Modifier = Modifier
 ) {
@@ -858,26 +952,49 @@ private fun EntriesList(
         state = listState,
         modifier = modifier
     ) {
-        items(entries, key = { it.id }) { item ->
-            RouteEntryRow(item = item)
+        itemsIndexed(entries, key = { _, item -> item.id }) { index, item ->
+            val isSkipped = !item.checked && nextUncheckedIndex != -1 && index < nextUncheckedIndex
+            RouteEntryRow(
+                item = item,
+                isSkipped = isSkipped
+            )
         }
     }
 }
 
 @Composable
-private fun RouteEntryRow(item: RouteEntryUi) {
-    val rowBg = if (item.checked) Color(0xFF1A241E) else Color(0xFF1B1E24)
+private fun RouteEntryRow(
+    item: RouteEntryUi,
+    isSkipped: Boolean
+) {
+    val rowBg = when {
+        item.checked -> Color(0xFF1A241E)
+        isSkipped -> Color(0xFF2B171A)
+        else -> Color(0xFF1B1E24)
+    }
+    val borderColor = if (isSkipped) Color(0xFFF85149) else Color(0xFF2D333B)
+    val textColor = when {
+        item.checked -> Color(0xFF8B949E)
+        isSkipped -> Color(0xFFFF7B72)
+        else -> Color.White
+    }
+    val boxBg = when {
+        item.checked -> Color(0xFF238636)
+        isSkipped -> Color(0xFFDA3633)
+        else -> Color(0xFF21262D)
+    }
+
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .height(44.dp)
             .background(rowBg)
-            .border(0.5.dp, Color(0xFF2D333B)),
+            .border(0.5.dp, borderColor),
         verticalAlignment = Alignment.CenterVertically
     ) {
         Text(
             text = item.title,
-            color = if (item.checked) Color(0xFF8B949E) else Color.White,
+            color = textColor,
             fontSize = 13.sp,
             maxLines = 1,
             modifier = Modifier
@@ -888,12 +1005,16 @@ private fun RouteEntryRow(item: RouteEntryUi) {
             modifier = Modifier
                 .width(44.dp)
                 .fillMaxHeight()
-                .border(0.5.dp, Color(0xFF2D333B))
-                .background(if (item.checked) Color(0xFF238636) else Color(0xFF21262D)),
+                .border(0.5.dp, borderColor)
+                .background(boxBg),
             contentAlignment = Alignment.Center
         ) {
             Text(
-                text = if (item.checked) "✓" else "",
+                text = when {
+                    item.checked -> "✓"
+                    isSkipped -> "!"
+                    else -> ""
+                },
                 color = Color.White,
                 fontWeight = FontWeight.Bold,
                 fontSize = 15.sp
